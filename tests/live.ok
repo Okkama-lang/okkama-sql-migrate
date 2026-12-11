@@ -4,20 +4,17 @@ module live;
 // user that may create databases (postgres://postgres:secret@host:5432/postgres).
 // Every test makes its own database and its own migration directory.
 
-import "pkg/sqlmigrate/src/sqlmigrate" take Migrator, MigrationFailure, MigrationState, Resolution,
-    MigrationStatus;
+import "pkg/sqlmigrate/src/sqlmigrate" take Migrator, MigrationFailure, Resolution, MigrationStatus;
 import "pkg/sqlmigrate/src/script" take SqlDialect;
 import "db/postgres" take PostgresDatabase, PostgresConnection;
-import "db/error" take DbFailure;
 import "os/environment" take Environment;
 import "fs/temp" take TemporaryDirectory;
 import "fs/file" take File, FileMode;
 import "fs/entry" take FileEntry;
-import "fs/path" take Path;
 import "async/atomic" take Atomic;
 
 // A fresh database and directory for one test.
-object Scratch {
+hidden object Scratch {
     has name is string;
     has admin is string;
     has directory is TemporaryDirectory;
@@ -59,7 +56,7 @@ object Scratch {
 }
 
 // The status as `version state` words.
-object States {
+hidden object States {
     has entries is @MigrationStatus;
 
     States(entries is @MigrationStatus) {
@@ -151,7 +148,7 @@ async test "a failing file rolls back, stays failed and runs again only after re
         await migrator.apply();
         "applied";
     }
-    catch MigrationFailure.blocked(reasons) {
+    catch MigrationFailure.blocked(_reasons) {
         "blocked";
     };
     test.is(again, "blocked");
@@ -179,7 +176,7 @@ async test "a migration is never replayed on its own after an unfinished run" {
         await migrator.apply();
         "applied";
     }
-    catch MigrationFailure.blocked(reasons) {
+    catch MigrationFailure.blocked(_reasons) {
         "blocked";
     };
     test.is(blocked, "blocked");
