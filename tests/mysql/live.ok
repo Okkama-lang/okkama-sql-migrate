@@ -1,0 +1,243 @@
+module live_mysql;
+
+// Live suite against MySQL 8.4 through the okkama-mysql package:
+// OKKAMA_MIGRATE_MYSQL_HOST, _PORT, _USER and _PASSWORD name a server and a
+// user that may create databases. Every test makes its own database and its
+// own migration directory. MySQL commits each DDL statement on its own, so a
+// failing file can leave its earlier statements behind: the version is
+// `failed` and the operator decides.
+
+import "pkg/sqlmigrate/src/sqlmigrate" take Migrator, MigrationFailure, Resolution, MigrationStatus;
+import "pkg/sqlmigrate/src/script" take SqlDialect;
+import "pkg/mysql/src/mysql" take MysqlDatabase, MysqlCredentials, MysqlTls, MysqlTlsMode,
+    MysqlOptions, MysqlConnection;
+import "crypto/secret" take SecretBytes;
+import "os/environment" take Environment;
+import "fs/temp" take TemporaryDirectory;
+import "fs/file" take File, FileMode;
+import "fs/entry" take FileEntry;
+import "async/atomic" take Atomic;
+
+// A fresh database and directory for one test.
+hidden object Scratch {
+    has name is string;
+    has directory is TemporaryDirectory;
+
+    Scratch(name is string) {
+        self.name = "okkama_migrate_" + name;
+        directory = TemporaryDirectory(prefix: "migrate-");
+    }
+
+    async created() is Scratch {
+        let server = await self.open("");
+        await server.execution("DROP DATABASE IF EXISTS " + name);
+        await server.execution("CREATE DATABASE " + name);
+        server.close();
+        self;
+    }
+
+    async connection() is MysqlConnection {
+        await self.open(name);
+    }
+
+    hidden async open(database is string) is MysqlConnection {
+        let environment = Environment();
+        await MysqlDatabase(
+            host: environment.maybe("OKKAMA_MIGRATE_MYSQL_HOST").text() else "127.0.0.1",
+            port: environment.maybe("OKKAMA_MIGRATE_MYSQL_PORT").int() else 33061,
+            credentials: MysqlCredentials(
+                user: environment.maybe("OKKAMA_MIGRATE_MYSQL_USER").text() else "root",
+                password: SecretBytes(environment.text("OKKAMA_MIGRATE_MYSQL_PASSWORD"))
+            ),
+            tls: MysqlTls(mode: MysqlTlsMode.disabled, authority: ""),
+            options: MysqlOptions(database)
+        ).connection();
+    }
+
+    write(file is string, text is string) is void {
+        File(path: directory.path().child(file), mode: FileMode.writing).text().write(text);
+    }
+
+    remove(file is string) is void {
+        FileEntry(path: directory.path().child(file)).remove();
+    }
+
+    migrator(connection is MysqlConnection) is Migrator {
+        Migrator(connection: connection, directory: directory.path(), dialect: SqlDialect.mysql);
+    }
+
+    close() is void {
+        directory.close();
+    }
+}
+
+// The status as state words.
+hidden object States {
+    has entries is @MigrationStatus;
+
+    States(entries is @MigrationStatus) {
+        self.entries = entries;
+    }
+
+    words() is @string {
+        entries.map() -> entry {
+            entry.line().split("  ")[1].split(":")[0];
+        };
+    }
+}
+
+async test "a fresh database gets every file in order, and a second apply does nothing" {
+    let scratch = await Scratch("fresh").created();
+    defer scratch.close();
+    scratch.write(
+        "0001_notes.sql",
+        "CREATE TABLE notes (id int PRIMARY KEY, body text NOT NULL);\n"
+    );
+    scratch.write(
+        "0002_seed.sql",
+        "INSERT INTO notes VALUES (1, 'a;b'), (2, 'it''s');\n# a comment; not a statement\nINSERT INTO notes VALUES (3, \"c\\\";d\");\n"
+    );
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    test.is(States(await migrator.status()).words(), ["pending", "pending"]);
+    test.is(await migrator.apply(), [1, 2]);
+    test.is(States(await migrator.status()).words(), ["applied", "applied"]);
+    test.is((await db.query("SELECT count(*) AS n FROM notes").one()).int("n"), 3);
+    test.is(await migrator.apply(), []);
+    db.close();
+}
+
+async test "a failing file is failed; MySQL keeps its earlier DDL, retry runs it again" {
+    let scratch = await Scratch("failing").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    scratch.write(
+        "0002_broken.sql",
+        "CREATE TABLE half (id int);\nINSERT INTO missing VALUES (1);\n"
+    );
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    let failed = try {
+        await migrator.apply();
+        0;
+    }
+    catch MigrationFailure.failed(version, message) {
+        test.ok(message.starts_with("42S02 "));
+        version;
+    };
+    test.is(failed, 2);
+    test.is(States(await migrator.status()).words(), ["applied", "failed"]);
+    // DDL commits on its own in MySQL: the first statement stayed.
+    test.is(
+        (await db.query(
+            "SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'half'"
+        ).one())
+            .int("n"),
+        1
+    );
+    // Fixed by hand: drop what stayed, then retry.
+    await db.execution("DROP TABLE half");
+    scratch.write("0002_broken.sql", "CREATE TABLE half (id int);\n");
+    await migrator.resolve(2, Resolution.retry);
+    test.is(await migrator.apply(), [2]);
+    db.close();
+}
+
+async test "an edited file, a missing file and an older pending file block" {
+    let scratch = await Scratch("drift").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    scratch.write("0003_late.sql", "CREATE TABLE late (id int);\n");
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    test.is(await migrator.apply(), [1, 3]);
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id bigint);\n");
+    scratch.write("0002_between.sql", "CREATE TABLE between_them (id int);\n");
+    scratch.remove("0003_late.sql");
+    let reasons = try {
+        await migrator.plan();
+        "";
+    }
+    catch MigrationFailure.blocked(reasons) {
+        reasons;
+    };
+    test.ok(reasons.contains("0001 notes  edited"));
+    test.ok(reasons.contains("0003 late  missing"));
+    test.ok(reasons.contains("0002 between  pending (older than applied 0003)"));
+    db.close();
+}
+
+async test "GET_LOCK keeps a second migrator out" {
+    let scratch = await Scratch("locked").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    let holder = await scratch.connection();
+    await holder.query("SELECT GET_LOCK('okkama_migrations', 0) AS taken").one();
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    let outcome = try {
+        await migrator.apply();
+        "applied";
+    }
+    catch MigrationFailure.locked {
+        "locked";
+    };
+    test.is(outcome, "locked");
+    await holder.query("SELECT RELEASE_LOCK('okkama_migrations') AS released").one();
+    test.is(await migrator.apply(), [1]);
+    holder.close();
+    db.close();
+}
+
+async test "migrators at the same time apply each version once" {
+    let scratch = await Scratch("together").created();
+    defer scratch.close();
+    for 1..6 -> version {
+        scratch.write(
+            "000" + version.string() + "_t" + version.string() + ".sql",
+            "CREATE TABLE t" + version.string() + " (id int);\nDO SLEEP(0.05);\n"
+        );
+    }
+    let first = scratch.migrator(await scratch.connection());
+    let second = scratch.migrator(await scratch.connection());
+    let one is async () is @int = first.apply;
+    let two is async () is @int = second.apply;
+    let running_one = spawn one();
+    let running_two = spawn two();
+    let locked = Atomic(0);
+    let applied is @int = [];
+    let all = Atomic(applied);
+    for [running_one, running_two] -> running {
+        try {
+            all.replace(all.value() + await running);
+        }
+        catch MigrationFailure.locked {
+            locked.replace(locked.value() + 1);
+        }
+    }
+    test.is(all.value().size(), 5);
+    test.ok(locked.value() <= 1);
+    let check = await scratch.connection();
+    test.is(
+        (await check.query("SELECT count(*) AS n FROM okkama_migrations WHERE state = 'applied'")
+            .one())
+            .int("n"),
+        5
+    );
+    check.close();
+}
+
+async test "a procedure body is one statement with the whole directive" {
+    let scratch = await Scratch("whole").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    scratch.write(
+        "0002_procedure.sql",
+        "-- migrate: whole\nCREATE PROCEDURE add_note(IN n int)\nBEGIN\n  INSERT INTO notes VALUES (n);\n  INSERT INTO notes VALUES (n + 1);\nEND\n"
+    );
+    let db = await scratch.connection();
+    test.is(await scratch.migrator(db).apply(), [1, 2]);
+    await db.execution("CALL add_note(1)");
+    test.is((await db.query("SELECT count(*) AS n FROM notes").one()).int("n"), 2);
+    db.close();
+}

@@ -30,7 +30,7 @@ entry = "src/main.ok"
 output = "target/migrate.spb"
 
 [dependencies]
-sqlmigrate = { path = "../sqlmigrate", version = "0.1.0" }
+sqlmigrate = { path = "../sqlmigrate", version = "0.2.0" }
 TOML
 cp "$here/examples/migrate.ok" src/main.ok
 cp -R "$here/examples/migrations" migrations

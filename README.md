@@ -1,9 +1,8 @@
 # sqlmigrate
 
 Ordered SQL migrations for Okkama: a library and a small command line to see the state of a database, plan and apply
-numbered `.sql` files. PostgreSQL works today through the standard library's driver (`db/postgres`). MySQL support is
-written (its lexical rules, lock and ledger SQL) and will be tested and documented as soon as the MySQL package is
-released; until then treat it as unsupported.
+numbered `.sql` files, on PostgreSQL through the standard library's driver (`db/postgres`) and on MySQL 8.4 through
+the [okkama-mysql](https://github.com/Okkama-lang/okkama-mysql) package (`SqlDialect.mysql`).
 
 ```text
 $ migrate status
@@ -18,7 +17,7 @@ applied 1 migration(s)
 
 ```toml
 [dependencies]
-sqlmigrate = { path = "../okkama-sql-migrate", version = "0.1.0" }
+sqlmigrate = { path = "../okkama-sql-migrate", version = "0.2.0" }
 ```
 
 with this repository checked out beside your project; `blade sync` installs it into `pkg/sqlmigrate`. It is pure Okkama (0.7.5 or later): nothing to build.
@@ -131,6 +130,24 @@ database holds (a comment, formatting), `resolve --accept VERSION`.
 
 There is no rollback of applied migrations, no reset and no schema-diff generator: write a new migration instead.
 
+## MySQL
+
+```okkama
+let db = await MysqlDatabase(host: "127.0.0.1", port: 3306, credentials: credentials, tls: MysqlTls(),
+    options: MysqlOptions("app")).connection();
+await Migrator(connection: db, directory: Path("migrations"), dialect: SqlDialect.mysql).apply();
+```
+
+Depend on `okkama-mysql` (a native package: `[native] allow = ["mysql"]`, built by `blade build`). What differs from
+PostgreSQL:
+
+- **Splitting**: `'…'` and `"…"` strings with backslash escapes, `` `…` `` identifiers, `#` and `-- ` comments. There are
+  no dollar quotes: a stored procedure or trigger body with semicolons is a `-- migrate: whole` file.
+- **Locking**: `GET_LOCK('okkama_migrations', 0)` on the migrator's connection.
+- **Transactions**: every DDL statement commits on its own, so a failing file may leave its earlier statements in
+  place. The version is `failed`, its message names the database's error, and you clean up by hand before
+  `resolve --retry`.
+
 ## Tests
 
 ```sh
@@ -142,6 +159,10 @@ scripts/pg-down.sh
 The live suite (`tests/live.ok`) covers a fresh database, a repeated apply that does nothing, an edited file, a
 failing file and its retry, an unfinished run that is never replayed, missing and out-of-order files, a held lock,
 two migrators at the same time and files outside a transaction. CI runs it on every push against PostgreSQL 17.6.
+
+`scripts/mysql-tests.sh` (with `OKKAMA_MYSQL_DIR`, a checkout of okkama-mysql) runs `tests/mysql/live.ok` against
+MySQL 8.4 through the native extension: a fresh database and a repeat, a failing file whose DDL stays and its retry,
+drift, `GET_LOCK`, two migrators at the same time and a procedure body. CI runs it on MySQL 8.4.13.
 
 ## License
 
