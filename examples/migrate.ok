@@ -1,0 +1,27 @@
+module migrate;
+
+// A migration command for one PostgreSQL database: DATABASE_URL names it,
+// MIGRATIONS the directory (migrations by default).
+//
+//     DATABASE_URL=postgres://app:secret@127.0.0.1:5432/app blade run -- status
+//     DATABASE_URL=… blade run -- apply
+
+import "pkg/sqlmigrate/src/sqlmigrate" take Migrator;
+import "pkg/sqlmigrate/src/cli" take MigrateCommand;
+import "pkg/sqlmigrate/src/script" take SqlDialect;
+import "db/postgres" take PostgresDatabase;
+import "os/environment" take Environment;
+import "cli/arguments" take ProcessArguments;
+import "fs/path" take Path;
+
+async main() is int {
+    let environment = Environment();
+    let db = await PostgresDatabase(environment.text("DATABASE_URL")).connection();
+    defer db.close();
+    let migrator = Migrator(
+        connection: db,
+        directory: Path(environment.maybe("MIGRATIONS").text() else "migrations"),
+        dialect: SqlDialect.postgres
+    );
+    await MigrateCommand(migrator).status_code(ProcessArguments().strings());
+}

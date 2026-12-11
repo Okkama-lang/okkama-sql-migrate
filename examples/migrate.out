@@ -1,0 +1,20 @@
+$ migrate status
+0001 notes  pending
+0002 note_search  pending
+0003 touch  pending
+$ migrate plan
+would apply 0001_notes.sql
+would apply 0002_note_search.sql
+would apply 0003_touch.sql
+$ migrate apply
+applied 3 migration(s)
+$ migrate apply
+applied 0 migration(s)
+$ migrate status
+0001 notes  applied
+0002 note_search  applied
+0003 touch  applied
+$ migrate resolve 2
+migrate: resolve: give exactly one of --retry, --applied, --accept
+Try 'migrate --help'.
+exit 2

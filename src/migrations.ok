@@ -1,0 +1,237 @@
+module sqlmigrate/migrations;
+
+// Migration files: one directory of `NNNN_name.sql`, applied in version order.
+//
+//     let found = MigrationDirectory(path: Path("migrations")).migrations();
+//
+// The version is the leading number (leading zeros do not count) and the name
+// the rest of the file name; two files with one version are refused, as is a
+// `.sql` file whose name does not start with a number and an underscore. The
+// checksum is the SHA-256 of the file's bytes, so any edit, whitespace
+// included, is seen.
+//
+// A file runs in one transaction unless it says otherwise in a comment line
+// at its top:
+//
+//     -- migrate: no-transaction   statements one by one, outside a transaction
+//     -- migrate: whole            the whole file as one statement, outside one
+
+import "fs/path" take Path;
+import "fs/directory" take Directory, DirectoryEntries;
+import "fs/file" take File, FileMode;
+import "fs/temp" take TemporaryDirectory;
+import "digest/sha2" take Sha256;
+import "encoding/utf" take Utf8Decoded;
+import "strings/parse" take Number;
+import "collections/ordering" take SortedBy;
+import "script" take SqlScript, SqlDialect;
+
+// How a migration runs.
+enum MigrationMode = (
+    // The statements in one transaction with the ledger's step.
+    transaction,
+    // Statement by statement, outside a transaction.
+    no_transaction,
+    // The whole file as one statement, outside a transaction.
+    whole
+);
+
+// A migration directory that cannot be read as one.
+enum MigrationFileFailure is Error = (
+    // A .sql file whose name is not NNNN_name.sql.
+    malformed(file is string),
+    // Two files with one version.
+    duplicate(version is int, first is string, second is string),
+    // A `-- migrate:` line that names no known mode.
+    unknown_directive(file is string, directive is string)
+);
+
+// One migration file.
+object Migration {
+    has version is int;
+    has name, file, text, checksum is string;
+
+    // A migration as read from file.
+    Migration(version is int, name is string, file is string, text is string, checksum is string) {
+        self.version = version;
+        self.name = name;
+        self.file = file;
+        self.text = text;
+        self.checksum = checksum;
+    }
+
+    // What the file is and how it is told apart.
+    cap Spec {
+        // The version, from the file name.
+        version is int {
+            version;
+        }
+
+        // The name after the version.
+        name is string {
+            name;
+        }
+
+        // The file name.
+        file is string {
+            file;
+        }
+
+        // The SHA-256 of the file's bytes, in hex.
+        checksum is string {
+            checksum;
+        }
+    }
+
+    // How it runs, from its directives.
+    mode() is MigrationMode {
+        let directives is @string = text.split("\n").filter() -> line {
+            line.trim().starts_with("-- migrate:");
+        }.map() -> line {
+            line.trim().slice(11, line.trim().length()).trim();
+        };
+        directives.reduce(MigrationMode.transaction) -> mode, directive {
+            if directive == "no-transaction" {
+                MigrationMode.no_transaction;
+            }
+            else if directive == "whole" {
+                MigrationMode.whole;
+            }
+            else {
+                throw MigrationFileFailure.unknown_directive(file, directive);
+            }
+        };
+    }
+
+    // The statements to run on a database of dialect.
+    statements(dialect is SqlDialect) is @string {
+        if self.mode() == MigrationMode.whole {
+            [text];
+        }
+        else {
+            SqlScript(text: text, dialect: dialect).statements();
+        }
+    }
+}
+
+// The `.sql` migrations of one directory, in version order.
+object MigrationDirectory {
+    has path is Path;
+
+    // The directory at path.
+    MigrationDirectory(:path);
+
+    // Its .sql migrations in version order.
+    migrations() is @Migration {
+        let files is @Path = DirectoryEntries(origin: Directory(path: path)).map() -> entry {
+            entry.path();
+        }.filter() -> file {
+            file.extension() == "sql";
+        };
+        let found is @Migration = files.map() -> file {
+            MigrationFileName(file.name()).migration(file);
+        };
+        let sorted = SortedBy(origin: found, key: (migration is Migration) is int {
+            migration::Spec::version;
+        });
+        let ordered is @Migration = (0..sorted.size()).map() -> index {
+            sorted.item(index);
+        };
+        for 1..ordered.size() -> index {
+            let before = ordered[index - 1];
+            let here = ordered[index];
+            confirm before::Spec::version != here::Spec::version
+                else throw MigrationFileFailure.duplicate(
+                    here::Spec::version,
+                    before::Spec::file,
+                    here::Spec::file
+                );
+        }
+        ordered;
+    }
+}
+
+hidden object MigrationFileName {
+    has name is string;
+
+    MigrationFileName(name is string) {
+        self.name = name;
+    }
+
+    migration(file is Path) is Migration {
+        let underscore = name.find("_") else -1;
+        confirm underscore > 0 && name.ends_with(".sql")
+            else throw MigrationFileFailure.malformed(name);
+        let digits = name.slice(0, underscore);
+        let only_digits = digits.characters().filter() -> character {
+            !"0123456789".contains(character.string());
+        }.size() == 0;
+        confirm only_digits && digits.length() <= 18
+            else throw MigrationFileFailure.malformed(name);
+        let bytes = File(path: file).binary().bytes();
+        Migration(
+            version: Number(digits).int(),
+            name: name.slice(underscore + 1, name.length() - 4),
+            file: name,
+            text: Utf8Decoded(bytes).string(),
+            checksum: Sha256(bytes).hex()
+        );
+    }
+}
+
+test "files are read in version order with their checksums and modes" {
+    let scratch = TemporaryDirectory(prefix: "migrations-");
+    defer scratch.close();
+    let write = (name is string, text is string) is void {
+        File(path: scratch.path().child(name), mode: FileMode.writing).text().write(text);
+    };
+    write("0010_later.sql", "SELECT 10;\n");
+    write("2_second.sql", "-- migrate: no-transaction\nSELECT 2;\n");
+    write("0001_first_one.sql", "SELECT 1;\nSELECT 'one;two';\n");
+    write("notes.md", "not a migration");
+    let found = MigrationDirectory(path: scratch.path()).migrations();
+    test.is(
+        found.map() -> migration {
+            migration::Spec::version;
+        },
+        [1, 2, 10]
+    );
+    test.is(found[0]::Spec::name, "first_one");
+    test.is(found[0].statements(SqlDialect.postgres), ["SELECT 1", "SELECT 'one;two'"]);
+    test.ok(found[1].mode() == MigrationMode.no_transaction);
+    test.is(found[2]::Spec::checksum, Sha256("SELECT 10;\n").hex());
+}
+
+test "a duplicate version, a malformed name and an unknown directive are refused" {
+    let scratch = TemporaryDirectory(prefix: "migrations-");
+    defer scratch.close();
+    let write = (name is string, text is string) is void {
+        File(path: scratch.path().child(name), mode: FileMode.writing).text().write(text);
+    };
+    write("0001_a.sql", "SELECT 1;");
+    write("01_b.sql", "SELECT 1;");
+    let duplicate = try {
+        MigrationDirectory(path: scratch.path()).migrations();
+        "read";
+    }
+    catch MigrationFileFailure.duplicate(version, first, second) {
+        version.string() + " " + first + " " + second;
+    };
+    test.is(duplicate, "1 0001_a.sql 01_b.sql");
+    let other = TemporaryDirectory(prefix: "migrations-");
+    defer other.close();
+    File(path: other.path().child("first.sql"), mode: FileMode.writing).text().write("SELECT 1;");
+    test.throws(MigrationFileFailure) {
+        MigrationDirectory(path: other.path()).migrations();
+    };
+    let directive = Migration(
+        version: 1,
+        name: "x",
+        file: "1_x.sql",
+        text: "-- migrate: maybe\nSELECT 1;",
+        checksum: ""
+    );
+    test.throws(MigrationFileFailure) {
+        directive.mode();
+    };
+}
