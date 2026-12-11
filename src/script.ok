@@ -1,0 +1,347 @@
+module sqlmigrate/script;
+
+// A migration file's SQL as the statements a driver runs one at a time.
+//
+//     let statements = SqlScript(text: source, dialect: SqlDialect.postgres).statements();
+//
+// The text is read as the database's lexer reads it, never cut at every
+// semicolon: a semicolon ends a statement only outside quotes, quoted
+// identifiers and comments. PostgreSQL: '...' with '' inside, E'...' with
+// backslash escapes, "...", $tag$...$tag$ bodies and nested /* */ comments.
+// MySQL: '...' and "..." with backslash escapes, `...`, # and "-- " comments.
+// A statement holds its own comments; one that is only whitespace and
+// comments is dropped. An unterminated quote or comment is
+// SqlScriptFailure.unterminated with the line it starts on.
+//
+// Not understood: psql or mysql client commands (\i, DELIMITER) and a
+// PostgreSQL BEGIN ATOMIC body without dollar quotes; write such a file as
+// one statement with the `-- migrate: whole` directive.
+
+import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "async/atomic" take Atomic;
+
+// Which database's lexical rules apply.
+enum SqlDialect = (
+    // PostgreSQL's lexical rules.
+    postgres,
+    // MySQL's lexical rules.
+    mysql
+);
+
+// SQL that cannot be split: where an unterminated quote or comment starts.
+enum SqlScriptFailure is Error = (
+    // A quote, dollar quote or comment that never ends, and its first line.
+    unterminated(what is string, line is int)
+);
+
+// The statements of one SQL text.
+object SqlScript {
+    has text is string;
+    has dialect is SqlDialect;
+
+    // The SQL text, read by dialect's rules.
+    SqlScript(:text, :dialect);
+
+    // The statements in order, each without its terminating semicolon.
+    statements() is @string {
+        let bytes = Utf8Encoded(text).bytes();
+        let codes is @int = (0..bytes.size()).map() -> index {
+            bytes[index].int();
+        };
+        let ends = SqlBoundaries(codes: codes, dialect: dialect).ends();
+        let start = Atomic(0);
+        let found is @string = [];
+        let kept = Atomic(found);
+        for ends -> end {
+            let piece = Utf8Decoded(bytes.slice(start.value(), end)).string();
+            if SqlMeaning(codes: codes, from: start.value(), to: end, dialect: dialect).present() {
+                kept.replace(kept.value() + [piece.trim()]);
+            }
+            start.replace(end + 1);
+        }
+        kept.value();
+    }
+}
+
+// The offsets of the semicolons that end statements, and the end of the text.
+hidden object SqlBoundaries {
+    has codes is @int;
+    has dialect is SqlDialect;
+
+    SqlBoundaries(:codes, :dialect);
+
+    ends() is @int {
+        let size = codes.size();
+        let at = Atomic(0);
+        let empty is @int = [];
+        let ends = Atomic(empty);
+        loop {
+            let here = at.value();
+            last if here >= size;
+            let code = codes[here];
+            if code == 59 {
+                ends.replace(ends.value() + [here]);
+                at.replace(here + 1);
+            }
+            else {
+                at.replace(self.after(here));
+            }
+        }
+        ends.value() + [size];
+    }
+
+    // The offset after the comment or quote that starts at at.
+    skip(at is int) is int {
+        self.after(at);
+    }
+
+    // The offset after the token that starts at here: a quote, a comment or
+    // one plain byte.
+    hidden after(here is int) is int {
+        let code = codes[here];
+        let following = self.code(here + 1);
+        if code == 39 {
+            let escaped = dialect == SqlDialect.mysql || self.escape_prefix(here);
+            return self.quoted(here, 39, escaped);
+        }
+        if code == 34 {
+            return self.quoted(here, 34, dialect == SqlDialect.mysql);
+        }
+        if code == 96 && dialect == SqlDialect.mysql {
+            return self.quoted(here, 96, false);
+        }
+        if code == 45 && following == 45 {
+            if dialect == SqlDialect.postgres || self.blank(here + 2) {
+                return self.line_end(here);
+            }
+        }
+        if code == 35 && dialect == SqlDialect.mysql {
+            return self.line_end(here);
+        }
+        if code == 47 && following == 42 {
+            return self.block_end(here);
+        }
+        if code == 36 && dialect == SqlDialect.postgres {
+            return self.dollar_end(here);
+        }
+        here + 1;
+    }
+
+    hidden code(at is int) is int {
+        if at < codes.size() {
+            codes[at];
+        }
+        else {
+            -1;
+        }
+    }
+
+    hidden blank(at is int) is bool {
+        let code = self.code(at);
+        code == -1 || code == 32 || code == 9 || code == 10 || code == 13;
+    }
+
+    // E'...' or e'...': backslash escapes (PostgreSQL).
+    hidden escape_prefix(here is int) is bool {
+        here > 0
+            && (codes[here - 1] == 69 || codes[here - 1] == 101)
+            && !(here > 1 && self.word(codes[here - 2]));
+    }
+
+    hidden word(code is int) is bool {
+        (code >= 65 && code <= 90)
+            || (code >= 97 && code <= 122)
+            || (code >= 48 && code <= 57)
+            || code == 95
+            || code >= 128;
+    }
+
+    // After the closing quote; a doubled quote stays inside.
+    hidden quoted(here is int, quote is int, escaped is bool) is int {
+        let at = Atomic(here + 1);
+        loop {
+            let now = at.value();
+            confirm now < codes.size()
+                else throw SqlScriptFailure.unterminated("quote", self.line(here));
+            let code = codes[now];
+            if escaped && code == 92 {
+                at.replace(now + 2);
+            }
+            else if code == quote {
+                if self.code(now + 1) == quote {
+                    at.replace(now + 2);
+                }
+                else {
+                    return now + 1;
+                }
+            }
+            else {
+                at.replace(now + 1);
+            }
+        }
+    }
+
+    hidden line_end(here is int) is int {
+        let at = Atomic(here);
+        loop {
+            let now = at.value();
+            last if now >= codes.size() || codes[now] == 10;
+            at.replace(now + 1);
+        }
+        at.value();
+    }
+
+    // After */; PostgreSQL nests block comments, MySQL does not.
+    hidden block_end(here is int) is int {
+        let at = Atomic(here + 2);
+        let depth = Atomic(1);
+        loop {
+            let now = at.value();
+            confirm now < codes.size()
+                else throw SqlScriptFailure.unterminated("comment", self.line(here));
+            if codes[now] == 42 && self.code(now + 1) == 47 {
+                depth.replace(depth.value() - 1);
+                if depth.value() == 0 {
+                    return now + 2;
+                }
+                at.replace(now + 2);
+            }
+            else if dialect == SqlDialect.postgres && codes[now] == 47 && self.code(now + 1) == 42 {
+                depth.replace(depth.value() + 1);
+                at.replace(now + 2);
+            }
+            else {
+                at.replace(now + 1);
+            }
+        }
+    }
+
+    // $tag$...$tag$; a $ that does not open a tag ($1, a$b) is one byte.
+    hidden dollar_end(here is int) is int {
+        if here > 0 && self.word(codes[here - 1]) {
+            return here + 1;
+        }
+        let close = Atomic(here + 1);
+        loop {
+            let now = close.value();
+            last if now >= codes.size() || codes[now] == 36;
+            let code = codes[now];
+            let digit = code >= 48 && code <= 57;
+            if !self.word(code) || (digit && now == here + 1) {
+                return here + 1;
+            }
+            close.replace(now + 1);
+        }
+        let tag_end = close.value();
+        if tag_end >= codes.size() {
+            return here + 1;
+        }
+        let length = tag_end - here + 1;
+        let at = Atomic(tag_end + 1);
+        loop {
+            let now = at.value();
+            confirm now + length <= codes.size()
+                else throw SqlScriptFailure.unterminated("dollar quote", self.line(here));
+            if codes[now] == 36 && self.same(here, now, length) {
+                return now + length;
+            }
+            at.replace(now + 1);
+        }
+    }
+
+    hidden same(left is int, right is int, length is int) is bool {
+        (0..length).reduce(true) -> equal, index {
+            equal && codes[left + index] == codes[right + index];
+        };
+    }
+
+    hidden line(at is int) is int {
+        (0..at).reduce(1) -> count, index {
+            if codes[index] == 10 {
+                count + 1;
+            }
+            else {
+                count;
+            }
+        };
+    }
+}
+
+// Whether a piece holds anything but whitespace and comments.
+hidden object SqlMeaning {
+    has codes is @int;
+    has from, to is int;
+    has dialect is SqlDialect;
+
+    SqlMeaning(:codes, :from, :to, :dialect);
+
+    present() is bool {
+        let at = Atomic(from);
+        let boundaries = SqlBoundaries(codes: codes, dialect: dialect);
+        loop {
+            let now = at.value();
+            last if now >= to;
+            let code = codes[now];
+            if code == 32 || code == 9 || code == 10 || code == 13 {
+                at.replace(now + 1);
+            }
+            else {
+                let following = if now + 1 < codes.size(): codes[now + 1] else: -1;
+                let comment = (code == 45 && following == 45)
+                    || (code == 35 && dialect == SqlDialect.mysql)
+                    || (code == 47 && following == 42);
+                if !comment {
+                    return true;
+                }
+                at.replace(boundaries.skip(now));
+            }
+        }
+        false;
+    }
+}
+
+test "statements end at semicolons outside quotes and comments" {
+    let source = "CREATE TABLE notes (id int, body text DEFAULT 'a;b');\n" +
+        "-- a comment; not a statement\n" +
+        "INSERT INTO notes VALUES (1, 'it''s; fine'); /* block; */\n" +
+        "CREATE FUNCTION f() RETURNS text AS $body$ SELECT ';' $body$ LANGUAGE sql;\n" +
+        "SELECT $1::int, E'\\';' , \"odd;name\" FROM notes;\n" +
+        "/* outer /* nested; */ still; */ SELECT 2;\n" +
+        "  ;\n-- trailing\n";
+    test.is(SqlScript(text: source, dialect: SqlDialect.postgres).statements(), [
+        "CREATE TABLE notes (id int, body text DEFAULT 'a;b')",
+        "-- a comment; not a statement\nINSERT INTO notes VALUES (1, 'it''s; fine')",
+        "/* block; */\nCREATE FUNCTION f() RETURNS text AS $body$ SELECT ';' $body$ LANGUAGE sql",
+        "SELECT $1::int, E'\\';' , \"odd;name\" FROM notes",
+        "/* outer /* nested; */ still; */ SELECT 2",
+    ]);
+}
+
+test "MySQL reads backslashes, backquotes and its comments" {
+    let source = "INSERT INTO t VALUES ('a\\';b', \"c;d\"); # hash; comment\n" +
+        "SELECT `odd;name` FROM t; --x;y\n" +
+        "SELECT 1 /* not /* nested */;";
+    test.is(SqlScript(text: source, dialect: SqlDialect.mysql).statements(), [
+        "INSERT INTO t VALUES ('a\\';b', \"c;d\")",
+        "# hash; comment\nSELECT `odd;name` FROM t",
+        "--x",
+        "y\nSELECT 1 /* not /* nested */",
+    ]);
+}
+
+test "an unterminated quote or comment names its line" {
+    let failures is @string = [
+        ["SELECT 1;\nSELECT 'open", "quote"],
+        ["SELECT 1;\n\n/* open", "comment"],
+        ["DO $x$ BEGIN END $y$;", "dollar quote"],
+    ].map() -> pair {
+        try {
+            SqlScript(text: pair[0], dialect: SqlDialect.postgres).statements();
+            "split";
+        }
+        catch SqlScriptFailure.unterminated(what, line) {
+            what + " " + line.string();
+        };
+    };
+    test.is(failures, ["quote 2", "comment 3", "dollar quote 1"]);
+}

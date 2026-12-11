@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.5"
+
+jobs:
+  okkama:
+    name: Okkama 0.7.5 (fmt, lint, check, unit tests, Blade check-only project)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: okkama fmt --check src/*.ok tests/*.ok examples/*.ok
+      - name: Lint and check the package
+        run: |
+          for f in src/*.ok; do okkama lint "$f"; okkama check "$f"; done
+      - name: Unit tests (the SQL splitter, migration files, the ledger's SQL)
+        run: |
+          for f in src/script.ok src/migrations.ok src/sqlmigrate.ok; do okkama run -t "$f"; done
+      - name: Clean Blade project with pkg/sqlmigrate copied; sync, check and lint every program
+        run: OKKAMA_MIGRATE_CHECK_ONLY=1 scripts/okkama-tests.sh
+
+  live:
+    name: Live against PostgreSQL 17.6 (clean Blade project, the example command, the live suite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Start PostgreSQL
+        run: scripts/pg-up.sh
+      - name: blade sync/build/run of the example (output compared) and the live suite
+        run: scripts/okkama-tests.sh
+      - name: Server log on failure
+        if: failure()
+        run: docker logs --tail 200 okkama-sql-migrate-pg || true
+      - name: Stop PostgreSQL
+        if: always()
+        run: scripts/pg-down.sh

@@ -1,0 +1,288 @@
+module live;
+
+// Live suite against PostgreSQL: OKKAMA_MIGRATE_PG_URL names a server and a
+// user that may create databases (postgres://postgres:secret@host:5432/postgres).
+// Every test makes its own database and its own migration directory.
+
+import "pkg/sqlmigrate/src/sqlmigrate" take Migrator, MigrationFailure, Resolution, MigrationStatus;
+import "pkg/sqlmigrate/src/script" take SqlDialect;
+import "db/postgres" take PostgresDatabase, PostgresConnection;
+import "os/environment" take Environment;
+import "fs/temp" take TemporaryDirectory;
+import "fs/file" take File, FileMode;
+import "fs/entry" take FileEntry;
+import "async/atomic" take Atomic;
+
+// A fresh database and directory for one test.
+hidden object Scratch {
+    has name is string;
+    has admin is string;
+    has directory is TemporaryDirectory;
+
+    Scratch(name is string) {
+        self.name = "okkama_migrate_" + name;
+        admin = Environment().text("OKKAMA_MIGRATE_PG_URL");
+        directory = TemporaryDirectory(prefix: "migrate-");
+    }
+
+    async created() is Scratch {
+        let server = await PostgresDatabase(admin).connection();
+        await server.execution("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)");
+        await server.execution("CREATE DATABASE " + name);
+        server.close();
+        self;
+    }
+
+    async connection() is PostgresConnection {
+        let base = admin.slice(0, (admin.find_last("/") else 0) + 1);
+        await PostgresDatabase(base + name).connection();
+    }
+
+    write(file is string, text is string) is void {
+        File(path: directory.path().child(file), mode: FileMode.writing).text().write(text);
+    }
+
+    remove(file is string) is void {
+        FileEntry(path: directory.path().child(file)).remove();
+    }
+
+    migrator(connection is PostgresConnection) is Migrator {
+        Migrator(connection: connection, directory: directory.path(), dialect: SqlDialect.postgres);
+    }
+
+    close() is void {
+        directory.close();
+    }
+}
+
+// The status as `version state` words.
+hidden object States {
+    has entries is @MigrationStatus;
+
+    States(entries is @MigrationStatus) {
+        self.entries = entries;
+    }
+
+    words() is @string {
+        entries.map() -> entry {
+            entry.line().split("  ")[1].split(":")[0];
+        };
+    }
+}
+
+async test "a fresh database gets every file in order, and a second apply does nothing" {
+    let scratch = await Scratch("fresh").created();
+    defer scratch.close();
+    scratch.write(
+        "0001_notes.sql",
+        "CREATE TABLE notes (id int PRIMARY KEY, body text NOT NULL);\n"
+    );
+    scratch.write(
+        "0002_seed.sql",
+        "INSERT INTO notes VALUES (1, 'a;b');\nINSERT INTO notes VALUES (2, 'c');\n"
+    );
+    scratch.write("README.txt", "not a migration");
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    test.is(States(await migrator.status()).words(), ["pending", "pending"]);
+    test.is((await migrator.plan()).size(), 2);
+    test.is(await migrator.apply(), [1, 2]);
+    test.is(States(await migrator.status()).words(), ["applied", "applied"]);
+    test.is((await db.query("SELECT count(*) AS n FROM notes").one()).int("n"), 2);
+    test.is(await migrator.apply(), []);
+    test.is((await migrator.plan()).size(), 0);
+    db.close();
+}
+
+async test "an edited applied file blocks until it is accepted" {
+    let scratch = await Scratch("edited").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    await migrator.apply();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id bigint);\n");
+    scratch.write("0002_more.sql", "CREATE TABLE more (id int);\n");
+    test.is(States(await migrator.status()).words(), ["edited", "pending"]);
+    let blocked = try {
+        await migrator.apply();
+        "applied";
+    }
+    catch MigrationFailure.blocked(reasons) {
+        reasons;
+    };
+    test.ok(blocked.starts_with("0001 notes  edited"));
+    await migrator.resolve(1, Resolution.accept);
+    test.is(await migrator.apply(), [2]);
+    db.close();
+}
+
+async test "a failing file rolls back, stays failed and runs again only after retry" {
+    let scratch = await Scratch("failing").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    scratch.write(
+        "0002_broken.sql",
+        "CREATE TABLE half (id int);\nINSERT INTO missing VALUES (1);\n"
+    );
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    let failed = try {
+        await migrator.apply();
+        0;
+    }
+    catch MigrationFailure.failed(version, message) {
+        test.ok(message.starts_with("42P01 "));
+        version;
+    };
+    test.is(failed, 2);
+    test.is(States(await migrator.status()).words(), ["applied", "failed"]);
+    // The transaction took the first statement back with it.
+    test.is(
+        (await db.query("SELECT count(*) AS n FROM pg_tables WHERE tablename = 'half'").one()).int(
+            "n"
+        ),
+        0
+    );
+    let again = try {
+        await migrator.apply();
+        "applied";
+    }
+    catch MigrationFailure.blocked(_reasons) {
+        "blocked";
+    };
+    test.is(again, "blocked");
+    scratch.write("0002_broken.sql", "CREATE TABLE half (id int);\n");
+    await migrator.resolve(2, Resolution.retry);
+    test.is(await migrator.apply(), [2]);
+    test.is(States(await migrator.status()).words(), ["applied", "applied"]);
+    db.close();
+}
+
+async test "a migration is never replayed on its own after an unfinished run" {
+    let scratch = await Scratch("unfinished").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    await migrator.apply();
+    // As a crash between `applying` and the commit leaves it.
+    scratch.write("0002_more.sql", "CREATE TABLE more (id int);\n");
+    await db.execution(
+        "INSERT INTO okkama_migrations (version, name, checksum, state, message) VALUES (2, 'more', 'x', 'applying', '')"
+    );
+    test.is(States(await migrator.status()).words(), ["applied", "applying"]);
+    let blocked = try {
+        await migrator.apply();
+        "applied";
+    }
+    catch MigrationFailure.blocked(_reasons) {
+        "blocked";
+    };
+    test.is(blocked, "blocked");
+    // Checked by hand: it did not take effect, so it runs again.
+    await migrator.resolve(2, Resolution.retry);
+    test.is(await migrator.apply(), [2]);
+    db.close();
+}
+
+async test "a missing file and a file older than the applied ones block" {
+    let scratch = await Scratch("drift").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    scratch.write("0003_late.sql", "CREATE TABLE late (id int);\n");
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    test.is(await migrator.apply(), [1, 3]);
+    scratch.write("0002_between.sql", "CREATE TABLE between_them (id int);\n");
+    scratch.remove("0003_late.sql");
+    let reasons = try {
+        await migrator.plan();
+        "";
+    }
+    catch MigrationFailure.blocked(reasons) {
+        reasons;
+    };
+    test.ok(reasons.contains("0003 late  missing"));
+    test.ok(reasons.contains("0002 between  pending (older than applied 0003)"));
+    db.close();
+}
+
+async test "a second migrator finds the lock taken and runs nothing" {
+    let scratch = await Scratch("locked").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int);\n");
+    let holder = await scratch.connection();
+    await holder.query("SELECT pg_advisory_lock(7957406061271413349)").one();
+    let db = await scratch.connection();
+    let migrator = scratch.migrator(db);
+    let outcome = try {
+        await migrator.apply();
+        "applied";
+    }
+    catch MigrationFailure.locked {
+        "locked";
+    };
+    test.is(outcome, "locked");
+    test.is(States(await migrator.status()).words(), ["pending"]);
+    await holder.query("SELECT pg_advisory_unlock(7957406061271413349)").one();
+    test.is(await migrator.apply(), [1]);
+    holder.close();
+    db.close();
+}
+
+async test "migrators at the same time apply each version once" {
+    let scratch = await Scratch("together").created();
+    defer scratch.close();
+    for 1..6 -> version {
+        scratch.write(
+            "000" + version.string() + "_t" + version.string() + ".sql",
+            "CREATE TABLE t" + version.string() + " (id int);\nSELECT pg_sleep(0.05);\n"
+        );
+    }
+    let first = scratch.migrator(await scratch.connection());
+    let second = scratch.migrator(await scratch.connection());
+    let one is async () is @int = first.apply;
+    let two is async () is @int = second.apply;
+    let running_one = spawn one();
+    let running_two = spawn two();
+    let locked = Atomic(0);
+    let applied is @int = [];
+    let all = Atomic(applied);
+    for [running_one, running_two] -> running {
+        try {
+            all.replace(all.value() + await running);
+        }
+        catch MigrationFailure.locked {
+            locked.replace(locked.value() + 1);
+        }
+    }
+    test.is(all.value().size(), 5);
+    test.ok(locked.value() <= 1);
+    let check = await scratch.connection();
+    test.is(
+        (await check.query("SELECT count(*) AS n FROM okkama_migrations WHERE state = 'applied'")
+            .one())
+            .int("n"),
+        5
+    );
+    check.close();
+}
+
+async test "a no-transaction file runs statement by statement" {
+    let scratch = await Scratch("outside").created();
+    defer scratch.close();
+    scratch.write("0001_notes.sql", "CREATE TABLE notes (id int, body text);\n");
+    scratch.write(
+        "0002_index.sql",
+        "-- migrate: no-transaction\nCREATE INDEX CONCURRENTLY notes_body ON notes (body);\n"
+    );
+    scratch.write(
+        "0003_function.sql",
+        "-- migrate: whole\nCREATE FUNCTION two() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END\n"
+    );
+    let db = await scratch.connection();
+    test.is(await scratch.migrator(db).apply(), [1, 2, 3]);
+    test.is((await db.query("SELECT two() AS n").one()).int("n"), 2);
+    db.close();
+}

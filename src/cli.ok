@@ -1,0 +1,148 @@
+module sqlmigrate/cli;
+
+// The migrator as a small command line: status, plan, apply and resolve.
+//
+//     main() is int {
+//         let db = await PostgresDatabase(Environment().text("DATABASE_URL")).connection();
+//         let migrator = Migrator(connection: db, directory: Path("migrations"), dialect: SqlDialect.postgres);
+//         await MigrateCommand(migrator).status_code(ProcessArguments().strings());
+//     }
+//
+//     app status                     every version and its state
+//     app plan                       what apply would run, or why it refuses
+//     app apply                      runs the pending files under the lock
+//     app resolve --retry VERSION    forgets a failed or unfinished version
+//     app resolve --applied VERSION  records a version checked by hand as done
+//     app resolve --accept VERSION   takes an edited applied file's checksum
+//
+// Exit status 0 on success, 1 when the migrator refuses or a migration
+// fails, 2 for a wrong command line.
+
+import "cli/command" take CliCommand, Flag, Operand, CliFailure;
+import "io/stdout" take Stdout, Stderr;
+import "strings/parse" take Number;
+import "sqlmigrate" take Migrator, MigrationFailure, Resolution;
+import "migrations" take MigrationFileFailure;
+import "script" take SqlScriptFailure;
+import "db/error" take DbFailure;
+
+// Runs one command line against a migrator.
+object MigrateCommand {
+    has migrator is Migrator;
+
+    // Commands for migrator.
+    MigrateCommand(migrator is Migrator) {
+        self.migrator = migrator;
+    }
+
+    // Does what arguments say; the process's exit status.
+    async status_code(arguments is @string) is int {
+        let status = CliCommand(name: "status", summary: "Every version and its state");
+        let plan = CliCommand(name: "plan", summary: "What apply would run");
+        let apply = CliCommand(name: "apply", summary: "Run the pending migrations");
+        let resolve = CliCommand(
+            name: "resolve",
+            summary: "Record a recovery for one version",
+            flags: [
+                Flag(name: "retry", help: "Forget a failed or unfinished version"),
+                Flag(name: "applied", help: "Record a version checked by hand as done"),
+                Flag(name: "accept", help: "Take an edited applied file's checksum")
+            ],
+            operands: [Operand(name: "VERSION")]
+        );
+        let root = CliCommand(name: "migrate", commands: [status, plan, apply, resolve]);
+        let out = Stdout();
+        let err = Stderr();
+        try {
+            let call = root.invocation(arguments);
+            let chosen = call.command();
+            if chosen == status {
+                let entries = await migrator.status();
+                for entries -> entry {
+                    out.writeln(entry.line());
+                }
+            }
+            else if chosen == plan {
+                let pending = await migrator.plan();
+                if pending.size() == 0 {
+                    out.writeln("nothing to apply");
+                }
+                for pending -> migration {
+                    out.writeln("would apply ", migration::Spec::file);
+                }
+            }
+            else if chosen == apply {
+                let done = await migrator.apply();
+                out.writeln("applied ", done.size().string(), " migration(s)");
+            }
+            else {
+                let picked is @Resolution = [
+                    if call.flag("retry"): [Resolution.retry] else: [],
+                    if call.flag("applied"): [Resolution.applied] else: [],
+                    if call.flag("accept"): [Resolution.accept] else: []
+                ].reduce([]) -> all, part {
+                    all + part;
+                };
+                confirm picked.size() == 1
+                    else throw CliFailure.detailed(
+                        0,
+                        "resolve",
+                        "give exactly one of --retry, --applied, --accept"
+                    );
+                let version = Number(call.operands()[0]).int();
+                await migrator.resolve(version, picked[0]);
+                out.writeln("resolved ", version.string());
+            }
+            0;
+        }
+        catch CliFailure.detailed(_index, token, message) {
+            err.write("migrate: " + token + ": " + message + "\nTry 'migrate --help'.\n");
+            2;
+        }
+        catch failure is MigrationFailure {
+            err.writeln("migrate: ", MigrateMessage(failure).text());
+            1;
+        }
+        catch failure is MigrationFileFailure {
+            err.writeln("migrate: ", failure.text());
+            1;
+        }
+        catch failure is SqlScriptFailure {
+            err.writeln("migrate: ", failure.text());
+            1;
+        }
+        catch failure is DbFailure {
+            err.writeln("migrate: ", failure.text());
+            1;
+        };
+    }
+}
+
+hidden object MigrateMessage {
+    has failure is MigrationFailure;
+
+    MigrateMessage(failure is MigrationFailure) {
+        self.failure = failure;
+    }
+
+    text() is string {
+        match failure {
+            case MigrationFailure.locked {
+                "another migrator holds the lock; nothing was run";
+            }
+            case MigrationFailure.blocked(reasons) {
+                "refusing to apply: " + reasons;
+            }
+            case MigrationFailure.failed(version, message) {
+                "version " + version.string() + " failed: " + message;
+            }
+            case MigrationFailure.ambiguous(version) {
+                "version " + version.string() +
+                    ": the commit's outcome is unknown; check the database, then resolve --applied or --retry";
+            }
+            case MigrationFailure.unresolvable(version, reason) {
+                "cannot resolve " + version.string() + ": " + reason;
+            }
+        }
+    }
+}

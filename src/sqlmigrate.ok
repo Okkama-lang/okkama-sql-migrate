@@ -1,0 +1,649 @@
+module sqlmigrate;
+
+// Ordered SQL migrations for PostgreSQL and MySQL, with a ledger, a lock and
+// no guessing.
+//
+//     let migrator = Migrator(
+//         connection: db,
+//         directory: Path("migrations"),
+//         dialect: SqlDialect.postgres
+//     );
+//     let entries = await migrator.status();      // every version and its state
+//     for entries -> entry { Stdout().writeln(entry.line()); }
+//     await migrator.apply();
+//
+// The ledger is the table okkama_migrations: one row per version with the
+// file's name and SHA-256 and its state, `applying`, `applied` or `failed`.
+// apply() takes a database lock first (pg_try_advisory_lock, GET_LOCK), so a
+// second migrator at the same time fails with MigrationFailure.locked instead
+// of running anything. It refuses to start while the ledger and the files
+// disagree: an applied file that was edited, a version in the ledger with no
+// file, a failed or unfinished migration, or a new file older than the newest
+// applied one. Then each pending file runs in order:
+//
+// - `applying` is written and committed first, so a crash leaves a trace;
+// - the statements run in one transaction together with the step to
+//   `applied`; a failure rolls the transaction back and marks the version
+//   `failed` with the database's code and message;
+// - a commit whose outcome is unknown (IndeterminateCommit) stops with
+//   MigrationFailure.ambiguous and leaves `applying`: the file may or may not
+//   have taken effect, so nothing is ever replayed on its own.
+//
+// What a transaction can undo depends on the database. PostgreSQL rolls back
+// DDL with the rest. MySQL commits each DDL statement implicitly, so a failed
+// file may leave its earlier statements applied; the version is `failed` and
+// the operator decides. Files marked `-- migrate: no-transaction` (CREATE
+// INDEX CONCURRENTLY, ALTER TYPE ... ADD VALUE) run statement by statement
+// outside a transaction with the same rule. resolve() is the explicit
+// recovery: `applied` records a checked-by-hand version as done, `retry`
+// forgets a failed or unfinished one so apply() runs it again, and `accept`
+// takes an edited applied file's new checksum. There is no rollback of
+// applied migrations and no reset.
+
+import "fs/path" take Path;
+import "db/connection" take DbConnection;
+import "db/transaction" take TransactionOptions;
+import "db/value" take DbInteger, DbText;
+import "db/row" take Row;
+import "db/error" take DbFailure, IndeterminateCommit;
+import "async/atomic" take Atomic;
+import "script" take SqlDialect;
+import "migrations" take Migration, MigrationDirectory, MigrationMode;
+
+// Where a version stands.
+enum MigrationState = (
+    // In the ledger as applied, with the file's checksum.
+    applied,
+    // A file the ledger does not know.
+    pending,
+    // Applied, but the file changed since.
+    edited,
+    // Its last run failed.
+    failed,
+    // Started and not finished: running now, or its outcome unknown.
+    applying,
+    // In the ledger, with no file.
+    missing
+);
+
+// What resolve() records.
+enum Resolution = (
+    // Record a failed or unfinished version, checked by hand, as done.
+    applied,
+    // Forget a failed or unfinished version so apply() runs it again.
+    retry,
+    // Take an edited applied file's new checksum.
+    accept
+);
+
+// Why the migrator stopped.
+enum MigrationFailure is Error = (
+    // Another migrator holds the lock; nothing ran.
+    locked,
+    // The ledger and the files disagree; nothing ran.
+    blocked(reasons is string),
+    // A migration failed; it is marked failed.
+    failed(version is int, message is string),
+    // The commit's outcome is unknown; the version stays applying.
+    ambiguous(version is int),
+    // resolve() cannot record that for this version.
+    unresolvable(version is int, reason is string)
+);
+
+// One version as the files and the ledger see it.
+object MigrationStatus {
+    has version is int;
+    has name is string;
+    has state is MigrationState;
+    has message is string;
+
+    // A version, its name, its state and what the ledger says of it.
+    MigrationStatus(version is int, name is string, state is MigrationState, message is string) {
+        self.version = version;
+        self.name = name;
+        self.state = state;
+        self.message = message;
+    }
+
+    // What callers may read of it.
+    cap Entry {
+        // The version.
+        version is int {
+            version;
+        }
+
+        // The name.
+        name is string {
+            name;
+        }
+
+        // Where it stands.
+        state is MigrationState {
+            state;
+        }
+    }
+
+    // `0003 add_index  failed: 23505 duplicate key`.
+    line() is string {
+        let word = match state {
+            case MigrationState.applied {
+                "applied";
+            }
+            case MigrationState.pending {
+                "pending";
+            }
+            case MigrationState.edited {
+                "edited";
+            }
+            case MigrationState.failed {
+                "failed";
+            }
+            case MigrationState.applying {
+                "applying";
+            }
+            case MigrationState.missing {
+                "missing";
+            }
+        };
+        let tail = if message == "": "" else: ": " + message;
+        MigrationVersion(version).text() + " " + name + "  " + word + tail;
+    }
+}
+
+// Applies the migrations of one directory to one database connection.
+object Migrator {
+    has connection is DbConnection;
+    has directory is Path;
+    has dialect is SqlDialect;
+
+    // The migrations in directory, for the database behind connection.
+    Migrator(:connection, :directory, :dialect);
+
+    // Every version of the files and of the ledger, in order.
+    async status() is @MigrationStatus {
+        let files = MigrationDirectory(path: directory).migrations();
+        let ledger = await self.ledger();
+        MigrationComparison(files: files, ledger: ledger).statuses();
+    }
+
+    // The files apply() would run now; MigrationFailure.blocked when it would
+    // refuse to.
+    async plan() is @Migration {
+        let files = MigrationDirectory(path: directory).migrations();
+        let ledger = await self.ledger();
+        MigrationComparison(files: files, ledger: ledger).pending();
+    }
+
+    // Runs the pending files in order under the lock; the versions applied.
+    async apply() is @int {
+        let lock = MigrationLock(connection: connection, dialect: dialect);
+        await lock.take();
+        let applied = try {
+            await self.locked_apply();
+        }
+        catch failure is Error {
+            await lock.release();
+            throw failure;
+        };
+        await lock.release();
+        applied;
+    }
+
+    // Records resolution for version under the lock.
+    async resolve(version is int, resolution is Resolution) is void {
+        let lock = MigrationLock(connection: connection, dialect: dialect);
+        await lock.take();
+        try {
+            await self.locked_resolve(version, resolution);
+        }
+        catch failure is Error {
+            await lock.release();
+            throw failure;
+        }
+        await lock.release();
+    }
+
+    hidden async locked_apply() is @int {
+        await connection.execution(LedgerSql(dialect).table());
+        let files = MigrationDirectory(path: directory).migrations();
+        let ledger = await self.ledger();
+        let pending = MigrationComparison(files: files, ledger: ledger).pending();
+        let empty is @int = [];
+        let done = Atomic(empty);
+        for pending -> migration {
+            await self.run(migration);
+            done.replace(done.value() + [migration::Spec::version]);
+        }
+        done.value();
+    }
+
+    hidden async run(migration is Migration) is void {
+        let sql = LedgerSql(dialect);
+        let version = DbInteger(migration::Spec::version);
+        let statements = migration.statements(dialect);
+        await connection.execution(
+            sql.insert(),
+            version,
+            DbText(migration::Spec::name),
+            DbText(migration::Spec::checksum),
+            DbText("applying")
+        );
+        if migration.mode() == MigrationMode.transaction {
+            await self.transactional(migration, statements);
+        }
+        else {
+            for 0..statements.size() -> index {
+                try {
+                    await connection.execution(statements[index]);
+                }
+                catch failure is DbFailure {
+                    let message = "statement " + (index + 1).string() + " of " +
+                        statements.size().string() + ", earlier ones stay applied: " +
+                        LedgerMessage(failure).text();
+                    await connection.execution(
+                        sql.mark(),
+                        DbText("failed"),
+                        DbText(message),
+                        version
+                    );
+                    throw MigrationFailure.failed(migration::Spec::version, message);
+                }
+            }
+            await connection.execution(sql.mark(), DbText("applied"), DbText(""), version);
+        }
+    }
+
+    hidden async transactional(migration is Migration, statements is @string) is void {
+        let sql = LedgerSql(dialect);
+        let version = DbInteger(migration::Spec::version);
+        let change = await connection.transaction(TransactionOptions());
+        try {
+            for statements -> statement {
+                await change.execution(statement);
+            }
+            await change.execution(sql.mark(), DbText("applied"), DbText(""), version);
+        }
+        catch failure is DbFailure {
+            try {
+                await change.rollback();
+            }
+            catch _ignored is Error {}
+            let message = LedgerMessage(failure).text();
+            await connection.execution(sql.mark(), DbText("failed"), DbText(message), version);
+            throw MigrationFailure.failed(migration::Spec::version, message);
+        }
+        try {
+            await change.commit();
+        }
+        catch unknown is IndeterminateCommit {
+            throw MigrationFailure.ambiguous(migration::Spec::version);
+        }
+        catch failure is DbFailure {
+            let message = "commit: " + LedgerMessage(failure).text();
+            await connection.execution(sql.mark(), DbText("failed"), DbText(message), version);
+            throw MigrationFailure.failed(migration::Spec::version, message);
+        }
+    }
+
+    hidden async locked_resolve(version is int, resolution is Resolution) is void {
+        await connection.execution(LedgerSql(dialect).table());
+        let files = MigrationDirectory(path: directory).migrations();
+        let ledger = await self.ledger();
+        let rows is @LedgerRow = ledger.filter() -> row {
+            row.version() == version;
+        };
+        confirm rows.size() == 1
+            else throw MigrationFailure.unresolvable(version, "not in the ledger");
+        let state = rows[0].state();
+        let sql = LedgerSql(dialect);
+        match resolution {
+            case Resolution.applied {
+                confirm state == "failed" || state == "applying"
+                    else throw MigrationFailure.unresolvable(version, "it is " + state);
+                await connection.execution(
+                    sql.mark(),
+                    DbText("applied"),
+                    DbText("resolved by hand"),
+                    DbInteger(version)
+                );
+            }
+            case Resolution.retry {
+                confirm state == "failed" || state == "applying"
+                    else throw MigrationFailure.unresolvable(version, "it is " + state);
+                await connection.execution(sql.forget(), DbInteger(version));
+            }
+            case Resolution.accept {
+                let matching is @Migration = files.filter() -> file {
+                    file::Spec::version == version;
+                };
+                confirm state == "applied" && matching.size() == 1
+                    else throw MigrationFailure.unresolvable(
+                        version,
+                        "only an applied file can be accepted"
+                    );
+                await connection.execution(
+                    sql.accept(),
+                    DbText(matching[0]::Spec::checksum),
+                    DbInteger(version)
+                );
+            }
+        }
+    }
+
+    // The ledger's rows; none when the table does not exist yet.
+    hidden async ledger() is @LedgerRow {
+        let rows = try {
+            await connection.query(LedgerSql(dialect).rows()).all(1000000);
+        }
+        catch failure is DbFailure {
+            confirm LedgerSql(dialect).absent(failure) else throw failure;
+            let absent_rows is @Row = [];
+            absent_rows;
+        };
+        rows.map() -> row {
+            LedgerRow(
+                version: row.int("version"),
+                name: row.text("name"),
+                checksum: row.text("checksum"),
+                state: row.text("state"),
+                message: row.text("message")
+            );
+        };
+    }
+}
+
+// A version as the ledger recorded it.
+hidden object LedgerRow {
+    has version is int;
+    has name, checksum, state, message is string;
+
+    LedgerRow(:version, :name, :checksum, :state, :message);
+
+    version() is int {
+        version;
+    }
+
+    name() is string {
+        name;
+    }
+
+    checksum() is string {
+        checksum;
+    }
+
+    state() is string {
+        state;
+    }
+
+    message() is string {
+        message;
+    }
+}
+
+// The files against the ledger.
+hidden object MigrationComparison {
+    has files is @Migration;
+    has ledger is @LedgerRow;
+
+    MigrationComparison(:files, :ledger);
+
+    statuses() is @MigrationStatus {
+        let known is @MigrationStatus = files.map() -> file {
+            let rows = self.rows(file::Spec::version);
+            if rows.size() == 0 {
+                MigrationStatus(
+                    version: file::Spec::version,
+                    name: file::Spec::name,
+                    state: MigrationState.pending,
+                    message: ""
+                );
+            }
+            else {
+                let row = rows[0];
+                let state = if row.state() == "failed" {
+                    MigrationState.failed;
+                }
+                else if row.state() == "applying" {
+                    MigrationState.applying;
+                }
+                else if row.checksum() != file::Spec::checksum {
+                    MigrationState.edited;
+                }
+                else {
+                    MigrationState.applied;
+                };
+                MigrationStatus(
+                    version: file::Spec::version,
+                    name: file::Spec::name,
+                    state: state,
+                    message: row.message()
+                );
+            }
+        };
+        let missing is @MigrationStatus = ledger.filter() -> row {
+            files.filter() -> file {
+                file::Spec::version == row.version();
+            }.size() == 0;
+        }.map() -> row {
+            MigrationStatus(
+                version: row.version(),
+                name: row.name(),
+                state: MigrationState.missing,
+                message: "in the ledger, no file"
+            );
+        };
+        let all = known + missing;
+        let sorted = all.filter() -> entry {
+            true;
+        };
+        MigrationOrder(sorted).ordered();
+    }
+
+    // What apply() runs; blocked when the ledger and the files disagree.
+    pending() is @Migration {
+        let statuses = self.statuses();
+        let problems is @string = statuses.filter() -> entry {
+            entry::Entry::state != MigrationState.applied
+                && entry::Entry::state != MigrationState.pending;
+        }.map() -> entry {
+            entry.line();
+        };
+        // The newest version the ledger has applied, its file there or not.
+        let newest = ledger.reduce(-1) -> high, row {
+            if row.state() == "applied" && row.version() > high {
+                row.version();
+            }
+            else {
+                high;
+            }
+        };
+        let late is @string = statuses.filter() -> entry {
+            entry::Entry::state == MigrationState.pending && entry::Entry::version < newest;
+        }.map() -> entry {
+            entry.line() + " (older than applied " + MigrationVersion(newest).text() + ")";
+        };
+        let reasons = problems + late;
+        confirm reasons.size() == 0 else throw MigrationFailure.blocked(reasons.join("; "));
+        files.filter() -> file {
+            self.rows(file::Spec::version).size() == 0;
+        };
+    }
+
+    hidden rows(version is int) is @LedgerRow {
+        ledger.filter() -> row {
+            row.version() == version;
+        };
+    }
+}
+
+hidden object MigrationOrder {
+    has entries is @MigrationStatus;
+
+    MigrationOrder(entries is @MigrationStatus) {
+        self.entries = entries;
+    }
+
+    ordered() is @MigrationStatus {
+        entries.reduce(entries.filter() -> entry {
+            false;
+        }) -> placed, entry {
+            let before is @MigrationStatus = placed.filter() -> other {
+                other::Entry::version < entry::Entry::version;
+            };
+            let after is @MigrationStatus = placed.filter() -> other {
+                other::Entry::version >= entry::Entry::version;
+            };
+            before + [entry] + after;
+        };
+    }
+}
+
+// A version as files spell it: at least four digits.
+hidden object MigrationVersion {
+    has version is int;
+
+    MigrationVersion(version is int) {
+        self.version = version;
+    }
+
+    text() is string {
+        let digits = version.string();
+        if digits.length() >= 4 {
+            digits;
+        }
+        else {
+            "0000".slice(0, 4 - digits.length()) + digits;
+        }
+    }
+}
+
+// A database failure as the ledger keeps it: its code and message.
+hidden object LedgerMessage {
+    has failure is DbFailure;
+
+    LedgerMessage(failure is DbFailure) {
+        self.failure = failure;
+    }
+
+    text() is string {
+        match failure {
+            case DbFailure.detailed(_, _, code, message) {
+                code + " " + message;
+            }
+        }
+    }
+}
+
+// The ledger's SQL in one dialect.
+hidden object LedgerSql {
+    has dialect is SqlDialect;
+
+    LedgerSql(dialect is SqlDialect) {
+        self.dialect = dialect;
+    }
+
+    table() is string {
+        if dialect == SqlDialect.postgres {
+            "CREATE TABLE IF NOT EXISTS okkama_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, " +
+                "checksum TEXT NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, " +
+                "changed_at TIMESTAMPTZ NOT NULL DEFAULT now())";
+        }
+        else {
+            "CREATE TABLE IF NOT EXISTS okkama_migrations (version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, " +
+                "checksum CHAR(64) NOT NULL, state VARCHAR(16) NOT NULL, message TEXT NOT NULL, " +
+                "changed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))";
+        }
+    }
+
+    rows() is string {
+        "SELECT version, name, checksum, state, message FROM okkama_migrations ORDER BY version";
+    }
+
+    insert() is string {
+        self.numbered(
+            "INSERT INTO okkama_migrations (version, name, checksum, state, message) VALUES (?, ?, ?, ?, '')"
+        );
+    }
+
+    mark() is string {
+        self.numbered("UPDATE okkama_migrations SET state = ?, message = ? WHERE version = ?");
+    }
+
+    forget() is string {
+        self.numbered("DELETE FROM okkama_migrations WHERE version = ?");
+    }
+
+    accept() is string {
+        self.numbered(
+            "UPDATE okkama_migrations SET checksum = ?, message = 'accepted edit' WHERE version = ?"
+        );
+    }
+
+    // The table does not exist: 42P01 (PostgreSQL), 1146 (MySQL).
+    absent(failure is DbFailure) is bool {
+        match failure {
+            case DbFailure.detailed(_, _, code, _) {
+                code == "42P01" || code == "1146" || code == "42S02";
+            }
+        }
+    }
+
+    // ? as $1, $2... for PostgreSQL.
+    hidden numbered(text is string) is string {
+        if dialect == SqlDialect.mysql {
+            return text;
+        }
+        let parts = text.split("?");
+        (1..parts.size()).reduce(parts[0]) -> joined, index {
+            joined + "$" + index.string() + parts[index];
+        };
+    }
+}
+
+// The database lock around apply() and resolve(): held by this connection.
+hidden object MigrationLock {
+    has connection is DbConnection;
+    has dialect is SqlDialect;
+
+    MigrationLock(:connection, :dialect);
+
+    async take() is void {
+        let sql = if dialect == SqlDialect.postgres {
+            "SELECT CASE WHEN pg_try_advisory_lock(7957406061271413349) THEN 1 ELSE 0 END AS taken";
+        }
+        else {
+            "SELECT COALESCE(GET_LOCK('okkama_migrations', 0), 0) AS taken";
+        };
+        let row = await connection.query(sql).one();
+        confirm row.int("taken") == 1 else throw MigrationFailure.locked;
+    }
+
+    async release() is void {
+        let sql = if dialect == SqlDialect.postgres {
+            "SELECT CASE WHEN pg_advisory_unlock(7957406061271413349) THEN 1 ELSE 0 END AS released";
+        }
+        else {
+            "SELECT COALESCE(RELEASE_LOCK('okkama_migrations'), 0) AS released";
+        };
+        try {
+            await connection.query(sql).one();
+        }
+        catch _ignored is Error {}
+    }
+}
+
+test "a version is spelled with at least four digits" {
+    test.is(MigrationVersion(3).text(), "0003");
+    test.is(MigrationVersion(20261211).text(), "20261211");
+}
+
+test "placeholders are numbered for PostgreSQL" {
+    test.is(
+        LedgerSql(SqlDialect.postgres).mark(),
+        "UPDATE okkama_migrations SET state = $1, message = $2 WHERE version = $3"
+    );
+    test.is(
+        LedgerSql(SqlDialect.mysql).forget(),
+        "DELETE FROM okkama_migrations WHERE version = ?"
+    );
+}
