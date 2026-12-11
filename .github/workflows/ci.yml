@@ -29,7 +29,7 @@ jobs:
           scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Format
-        run: okkama fmt --check src/*.ok tests/*.ok examples/*.ok
+        run: okkama fmt --check src/*.ok tests/*.ok tests/mysql/*.ok examples/*.ok
       - name: Lint and check the package
         run: |
           for f in src/*.ok; do okkama lint "$f"; okkama check "$f"; done
@@ -59,3 +59,35 @@ jobs:
       - name: Stop PostgreSQL
         if: always()
         run: scripts/pg-down.sh
+
+  mysql:
+    name: Live against MySQL 8.4.13 through okkama-mysql (clean Blade project, native extension, the MySQL suite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # okkama-mysql main, the 0.1.0 release merge.
+      OKKAMA_MYSQL_COMMIT: ba3ba22270323a4204765ac48308ac20ad73f7ce
+      RUST_VERSION: "1.97"
+    steps:
+      - uses: actions/checkout@v5
+      - name: okkama-mysql at its pinned commit
+        uses: actions/checkout@v5
+        with:
+          repository: Okkama-lang/okkama-mysql
+          ref: ${{ env.OKKAMA_MYSQL_COMMIT }}
+          path: .test/okkama-mysql
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Start MySQL 8.4.13 (okkama-mysql's test server)
+        run: cd .test/okkama-mysql && MYSQL_IMAGE=mysql:8.4.13 scripts/mysql-up.sh
+      - name: blade sync/build with the native extension, the MySQL suite
+        run: OKKAMA_MYSQL_DIR=.test/okkama-mysql OKKAMA_MIGRATE_MYSQL_PASSWORD=root-test-only scripts/mysql-tests.sh
+      - name: Server log on failure
+        if: failure()
+        run: docker logs --tail 200 okkama-mysql-test || true
