@@ -54,7 +54,7 @@ file runs:
 `examples/migrate.ok` is a complete program: `DATABASE_URL` names the database (`postgres://user:secret@host/db`) and
 `MIGRATIONS` the directory (`migrations` by default).
 
-```okkama
+```typescript
 async main() is int {
     let environment = Environment();
     let db = await PostgresDatabase(environment.text("DATABASE_URL")).connection();
@@ -132,7 +132,7 @@ There is no rollback of applied migrations, no reset and no schema-diff generato
 
 ## MySQL
 
-```okkama
+```typescript
 let db = await MysqlDatabase(host: "127.0.0.1", port: 3306, credentials: credentials, tls: MysqlTls(),
     options: MysqlOptions("app")).connection();
 await Migrator(connection: db, directory: Path("migrations"), dialect: SqlDialect.mysql).apply();
